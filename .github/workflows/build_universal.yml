@@ -533,8 +533,7 @@ jobs:
               clone_root_repository
               git -C "$ROOT_DIR" checkout -q -B "$ROOT_BRANCH" "$ROOT_COMMIT"
               FINASU_DIR="$KSU_FOLDER" FINASU_KEEP_SOURCE=1 \
-                bash <(curl --fail --location --proto '=https' --retry 3 --retry-delay 3 \
-                  https://raw.githubusercontent.com/LyraVoid/FinaSU/master/kernel/setup.sh) "$ROOT_COMMIT"
+                bash "$ROOT_DIR/kernel/setup.sh" "$ROOT_COMMIT"
               ;;
             sukisu)
               rm -rf "$ROOT_DIR"
