@@ -367,7 +367,7 @@ jobs:
             python3 rsync unzip xz-utils zip zstd
           pahole --version
 
-      - name: Download AOSP Clang & clone LineageOS sm8750 sibling trio
+      - name: Download Clang & clone device sources
         id: fetch_src
         timeout-minutes: 12
         run: |
@@ -419,7 +419,7 @@ jobs:
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/clang/lib64:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           head -n 6 "$RUNNER_TEMP/kernel/oneplus/sm8750/Makefile"
 
-      - name: Integrate Root (hot-YUser / WildKernels root-setup aligned)
+      - name: Integrate Root Manager
         id: root_setup
         env:
           GH_TOKEN: ${{ github.token }}
@@ -692,7 +692,7 @@ jobs:
           echo "ver_name=${KSU_TAG}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "Integrated ${ROOT_VARIANT}."
 
-      - name: Integrate SUSFS (LingLuo driver and kernel patch flows)
+      - name: Integrate SUSFS
         id: susfs
         if: ${{ env.ENABLE_SUSFS == 'true' && env.CLEAN_BASELINE != 'true' }}
         timeout-minutes: 15
@@ -864,7 +864,7 @@ jobs:
             echo "Droidspaces disabled."
           fi
 
-      - name: Configure pure LineageOS 24 universal kernel
+      - name: Configure universal kernel
         id: cfg
         if: ${{ steps.susfs.outputs.deferred != 'true' }}
         timeout-minutes: 5
