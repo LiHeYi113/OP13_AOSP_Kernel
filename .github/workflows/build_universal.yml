@@ -990,9 +990,9 @@ jobs:
               exit 1
             fi
           fi
-          # LineageOS setlocalversion already supports --no-dirty. Apply it
-          # at the source of UTS_RELEASE generation so every later make invocation
-          # keeps the LOS commit hash (-g<12 hex>) but never appends -dirty.
+          # LineageOS setlocalversion supports --no-dirty. Apply it at the
+          # source of UTS_RELEASE generation so all later make invocations keep
+          # the LOS commit hash (-g<12 hex>) without appending -dirty.
           python3 - <<'PY'
           from pathlib import Path
 
@@ -1014,34 +1014,22 @@ jobs:
 
           timeout 120 make "${MAKE_ARGS[@]}" prepare
 
-          # Validate both generated release files after prepare. The source-level
-          # --no-dirty change above also protects later rebuilds during compilation.
+          # Verify both generated release files agree and are clean.
           python3 - <<'PY'
           from pathlib import Path
           import re
 
           header = Path("out/include/generated/utsrelease.h").read_text(encoding="utf-8")
           release = Path("out/include/config/kernel.release").read_text(encoding="utf-8").strip()
-          match = re.search(r'^#define UTS_RELEASE "([^"]+)"
-          # while preserving the LOS git-describe hash in the real built UTS_RELEASE.
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          header = Path('out/include/generated/utsrelease.h')
-          release = Path('out/include/config/kernel.release')
-          for path in (header, release):
-              if not path.is_file():
-                  raise SystemExit(f'missing generated kernel release file: {path}')
-              content = path.read_text(encoding='utf-8')
-              content = re.sub(r'-dirty(?="$)', '', content, flags=re.M)
-              path.write_text(content, encoding='utf-8')
-
-          content = header.read_text(encoding='utf-8')
-          match = re.search(r'^#define UTS_RELEASE "([^"]+)"$', content, re.M)
-          if not match or match.group(1).endswith('-dirty'):
-              raise SystemExit('failed to normalize generated UTS_RELEASE')
-          print(f'Normalized UTS_RELEASE: {match.group(1)}')
+          match = re.search(r'^#define UTS_RELEASE "([^"]+)"$', header, re.M)
+          if not match:
+              raise SystemExit("generated utsrelease.h has no UTS_RELEASE")
+          uts = match.group(1)
+          if uts.endswith("-dirty") or release.endswith("-dirty"):
+              raise SystemExit(f"-dirty remains: header={uts}, kernel.release={release}")
+          if uts != release:
+              raise SystemExit(f"UTS_RELEASE mismatch: header={uts}, kernel.release={release}")
+          print(f"Verified clean UTS_RELEASE: {uts}")
           PY
 
           KVER="$(make -s "${MAKE_ARGS[@]}" kernelversion)"
