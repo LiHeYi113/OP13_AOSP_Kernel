@@ -990,9 +990,548 @@ jobs:
               exit 1
             fi
           fi
+          # LineageOS setlocalversion already supports --no-dirty. Apply it
+          # at the source of UTS_RELEASE generation so every later make invocation
+          # keeps the LOS commit hash (-g<12 hex>) but never appends -dirty.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("scripts/setlocalversion")
+          source = path.read_text(encoding="utf-8")
+          replacements = {
+              'scm_version="$(scm_version)"':
+                  'scm_version="$(scm_version --no-dirty)"',
+              'scm_version="$(scm_version --short)"':
+                  'scm_version="$(scm_version --short --no-dirty)"',
+          }
+          for old, new in replacements.items():
+              if old not in source:
+                  raise SystemExit(f"expected setlocalversion call not found: {old}")
+              source = source.replace(old, new, 1)
+          path.write_text(source, encoding="utf-8")
+          print("Patched scripts/setlocalversion: preserve SCM hash, suppress -dirty")
+          PY
+
           timeout 120 make "${MAKE_ARGS[@]}" prepare
 
-          # Root/SUSFS integration dirties the checkout; remove only that marker
+          # Validate both generated release files after prepare. The source-level
+          # --no-dirty change above also protects later rebuilds during compilation.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          header = Path("out/include/generated/utsrelease.h").read_text(encoding="utf-8")
+          release = Path("out/include/config/kernel.release").read_text(encoding="utf-8").strip()
+          match = re.search(r'^#define UTS_RELEASE "([^"]+)"
+          # while preserving the LOS git-describe hash in the real built UTS_RELEASE.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          header = Path('out/include/generated/utsrelease.h')
+          release = Path('out/include/config/kernel.release')
+          for path in (header, release):
+              if not path.is_file():
+                  raise SystemExit(f'missing generated kernel release file: {path}')
+              content = path.read_text(encoding='utf-8')
+              content = re.sub(r'-dirty(?="$)', '', content, flags=re.M)
+              path.write_text(content, encoding='utf-8')
+
+          content = header.read_text(encoding='utf-8')
+          match = re.search(r'^#define UTS_RELEASE "([^"]+)"$', content, re.M)
+          if not match or match.group(1).endswith('-dirty'):
+              raise SystemExit('failed to normalize generated UTS_RELEASE')
+          print(f'Normalized UTS_RELEASE: {match.group(1)}')
+          PY
+
+          KVER="$(make -s "${MAKE_ARGS[@]}" kernelversion)"
+          KREL="$(grep -oP 'UTS_RELEASE "\K[^"]+' out/include/generated/utsrelease.h || cat out/include/config/kernel.release)"
+          echo "kver=$KVER" >> "$GITHUB_OUTPUT"
+          echo "krel=$KREL" >> "$GITHUB_OUTPUT"
+
+          echo "Kernel configuration summary:"
+          echo "Kernel version: $KVER"
+          echo "UTS_RELEASE   = $KREL"
+          grep -E '^CONFIG_(KSU|KSU_HOOK_SUSFS_INLINE|KSU_HOOK_TRACEPOINT|KSU_SUSFS|LTO|CFI_CLANG|MODVERSIONS|MODULE_SIG|LOCALVERSION|NOMOUNT|SYSVIPC|POSIX_MQUEUE|IPC_NS|PID_NS|DEVTMPFS|NETFILTER_XT_MATCH_ADDRTYPE|CFS_BANDWIDTH|CGROUP_PIDS)' out/.config | sort
+          if [ "$CLEAN_BASELINE" != "true" ]; then
+            echo "### Root hook implementation" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$ROOT_FLAVOR" = "next" ]; then
+              echo "- Hook: Hybrid Hook" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- Hook: SUSFS Inline Hooks" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "- Root: $ROOT_VARIANT" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          cp out/.config "$RUNNER_TEMP/out_pkg/built.config"
+          cp out/include/generated/utsrelease.h "$RUNNER_TEMP/out_pkg/utsrelease.h"
+
+      - name: Build Image & vmlinux.symvers
+        id: compile
+        if: ${{ steps.susfs.outputs.deferred != 'true' }}
+        timeout-minutes: 40
+        run: |
+          cd "$KERNEL_DIR"
+          NPROC="$(nproc)"
+          echo "Building ${ROOT_VARIANT} with ${NPROC} cores (LTO=${LTO_MODE})..."
+          START_TS="$(date +%s)"
+
+          set -o pipefail
+          KSU_BUILD_ARGS=()
+          timeout 2280 make -j"$NPROC" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CC=clang \
+            LD=ld.lld \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            KBUILD_BUILD_USER=build-user \
+            KBUILD_BUILD_HOST=build-host \
+            CONFIG_OPLUS_DEVICE_DTBS=y \
+            "${KSU_BUILD_ARGS[@]}" \
+            Image 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+          END_TS="$(date +%s)"
+          echo "Build finished in $((END_TS - START_TS))s"
+          ls -lh out/arch/arm64/boot/Image out/vmlinux.symvers
+
+          # Extract exact compiled KSU_VERSION from Kbuild log when emitted, fallback to pre-calc
+          LOG_VER="$(grep -oE -- '-- [^:]+version( code)?: [0-9]+' "$RUNNER_TEMP/build.log" | tail -n1 | grep -oE '[0-9]+' || true)"
+          FINAL_VER="${LOG_VER:-${{ steps.susfs.outputs.effective_ver_code || steps.root_setup.outputs.ver_code || 'none' }}}"
+          echo "ver_code=$FINAL_VER" >> "$GITHUB_OUTPUT"
+          echo "Compiled Root version code: $FINAL_VER"
+          echo "SUSFS hits in Image: $(strings out/arch/arm64/boot/Image | grep -ci 'susfs' || true)"
+
+      - name: Run Multi-ROM live KMI / MODVERSIONS CRC verification gate
+        id: crc_gate
+        if: ${{ steps.susfs.outputs.deferred != 'true' }}
+        timeout-minutes: 10
+        run: |
+          cd "$KERNEL_DIR"
+          cp out/vmlinux.symvers "$RUNNER_TEMP/out_pkg/vmlinux.symvers"
+
+          EXTRA_ARGS=()
+          if [ -n "$CUSTOM_ROM_URL" ]; then
+            EXTRA_ARGS+=(--custom-rom-url "$CUSTOM_ROM_URL")
+          fi
+
+          set +e
+          python3 "$GITHUB_WORKSPACE/.github/scripts/verify_multi_rom.py" \
+            --symvers out/vmlinux.symvers \
+            --config out/.config \
+            --built-kver "${{ steps.cfg.outputs.kver }}" \
+            --built-krel "${{ steps.cfg.outputs.krel }}" \
+            --kernel-branch "$KERNEL_BRANCH" \
+            --extract-script "$GITHUB_WORKSPACE/.github/scripts/extract_rom_target.py" \
+            --out-dir "$RUNNER_TEMP/out_pkg" \
+            --use-sudo \
+            --step-summary "$GITHUB_STEP_SUMMARY" \
+            "${EXTRA_ARGS[@]}"
+          GATE_RC=$?
+          set -e
+
+          if [ "$GATE_RC" -eq 0 ]; then
+            echo "status=PASS" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=FAIL" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package AnyKernel3 ZIP (only when CRC gate PASS)
+        id: pkg
+        if: ${{ steps.susfs.outputs.deferred != 'true' && steps.crc_gate.outputs.status == 'PASS' }}
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/AnyKernel3"
+          cd "$RUNNER_TEMP/AnyKernel3"
+          git init -q
+          git remote add origin "$AK3_REPO"
+          timeout 120 git fetch --depth=1 origin "$AK3_SHA"
+          git checkout -q FETCH_HEAD
+
+          # Keep upstream AnyKernel3 scripts/core, but replace its default ARM32 binaries
+          # with the dedicated AArch64 tool builds from osm0sis/AnyKernel3@arm64-tools.
+          # This branch stores the tool binaries at repository root, not under tools/.
+          TOOLS_DIR="$RUNNER_TEMP/AnyKernel3-arm64-tools"
+          mkdir -p "$TOOLS_DIR"
+          git -C "$TOOLS_DIR" init -q
+          git -C "$TOOLS_DIR" remote add origin "$AK3_REPO"
+          timeout 120 git -C "$TOOLS_DIR" fetch --depth=1 origin "$AK3_ARM64_TOOLS_SHA"
+          git -C "$TOOLS_DIR" checkout -q FETCH_HEAD
+
+          AK3_BINARIES=(
+            busybox
+            magiskboot
+            fec
+            httools_static
+            snapshotupdater_static
+            lptools_static
+            magiskpolicy
+          )
+
+          # Keep the allowlist strict, but warn when upstream adds another root-level AArch64 ELF.
+          while IFS= read -r candidate; do
+            case "$candidate" in */*|"") continue ;; esac
+            case " ${AK3_BINARIES[*]} " in *" $candidate "*) continue ;; esac
+            if [ -f "$TOOLS_DIR/$candidate" ] && file -b "$TOOLS_DIR/$candidate" | grep -qE '^ELF 64-bit .*ARM aarch64'; then
+              echo "::warning::New root-level AArch64 ELF in AnyKernel3 arm64-tools: $candidate (review and add to AK3_BINARIES if required)."
+            fi
+          done < <(git -C "$TOOLS_DIR" ls-tree --name-only HEAD)
+
+          for tool in "${AK3_BINARIES[@]}"; do
+            SOURCE="$TOOLS_DIR/$tool"
+            DEST="$RUNNER_TEMP/AnyKernel3/tools/$tool"
+            if [ ! -s "$SOURCE" ]; then
+              echo "ERROR: missing AArch64 AK3 tool: $SOURCE" >&2
+              exit 1
+            fi
+            install -m 0755 "$SOURCE" "$DEST"
+            HEADER="$(readelf -h "$DEST")"
+            grep -q 'Class:.*ELF64' <<< "$HEADER" || {
+              echo "ERROR: $tool is not ELF64" >&2
+              exit 1
+            }
+            grep -q 'Machine:.*AArch64' <<< "$HEADER" || {
+              echo "ERROR: $tool is not AArch64" >&2
+              exit 1
+            }
+            echo "Verified AArch64: $tool"
+          done
+
+          KVER="${{ steps.cfg.outputs.kver }}"
+          KREL="${{ steps.cfg.outputs.krel }}"
+          KSU_CODE="${{ steps.compile.outputs.ver_code }}"
+          SUSFS_VER="${{ steps.susfs.outputs.ver || 'none' }}"
+          LTO_TAG=$([ "$LTO_MODE" = "thin" ] && echo "ThinLTO" || echo "NoLTO")
+          LTO_SUFFIX=$([ "$LTO_MODE" = "thin" ] && echo "" || echo "-NoLTO")
+
+          # Flash package names contain only the root manager variant and its version code.
+          if [ "$CLEAN_BASELINE" = "true" ]; then
+            BASE_NAME="CleanBaseline"
+          else
+            BASE_NAME="${ROOT_VARIANT}_${KSU_CODE}"
+          fi
+
+          IMG_OUT="$RUNNER_TEMP/out_pkg/Image-${BASE_NAME}"
+          ZIP_NAME="AK3-${BASE_NAME}.zip"
+          ZIP_OUT="$RUNNER_TEMP/out_pkg/${ZIP_NAME}"
+
+          cp "$KERNEL_DIR/out/arch/arm64/boot/Image" "$IMG_OUT"
+
+          rm -rf .git README.md modules patch ramdisk
+          cp "$IMG_OUT" ./Image
+          cat > anykernel.sh << EOF
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=${BASE_NAME} (Multi-ROM KMI Verified)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          NO_MAGISK_CHECK=1;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+          zip -r9 "$ZIP_OUT" ./*
+
+          # Verify the actual archive payload, not only the staging files.
+          VERIFY_DIR="$RUNNER_TEMP/ak3-zip-verify"
+          mkdir -p "$VERIFY_DIR"
+          for tool in "${AK3_BINARIES[@]}"; do
+            unzip -p "$ZIP_OUT" "tools/$tool" > "$VERIFY_DIR/$tool"
+            HEADER="$(readelf -h "$VERIFY_DIR/$tool")"
+            grep -q 'Class:.*ELF64' <<< "$HEADER" || {
+              echo "ERROR: packaged $tool is not ELF64" >&2
+              exit 1
+            }
+            grep -q 'Machine:.*AArch64' <<< "$HEADER" || {
+              echo "ERROR: packaged $tool is not AArch64" >&2
+              exit 1
+            }
+          done
+          echo "All packaged AnyKernel3 tools passed ELF64/AArch64 validation."
+
+          cd "$RUNNER_TEMP/out_pkg"
+          sha256sum "$ZIP_NAME" "$(basename "$IMG_OUT")" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cp "$ZIP_OUT" "$RUNNER_TEMP/release_ready/$ZIP_NAME"
+          cp "$RUNNER_TEMP/out_pkg/crc_table.md" "$RUNNER_TEMP/release_ready/crc_table.md"
+          cp "$RUNNER_TEMP/out_pkg/crc_summary_line.txt" "$RUNNER_TEMP/release_ready/crc_summary_line.txt"
+
+          EFF_ROOT_COMMIT="${{ steps.susfs.outputs.effective_commit || env.ROOT_COMMIT }}"
+          EFF_VER_NAME="${{ steps.susfs.outputs.effective_ver_name || steps.root_setup.outputs.ver_name || 'none' }}"
+          python3 - "$RUNNER_TEMP/release_ready/flavor_result.json" \
+            "$ROOT_FLAVOR" "$ROOT_VARIANT" "$ROOT_REPO" "$ROOT_BRANCH" "$EFF_ROOT_COMMIT" \
+            "$KSU_CODE" "$EFF_VER_NAME" \
+            "$KVER" "$KREL" "$LTO_TAG" "$SUSFS_VER" "${SUSFS_SHA:0:8}" "$ZIP_NAME" \
+            "${{ steps.fetch_src.outputs.clang_ver }}" <<'PY'
+          import json, sys
+          (outp, flavor, variant, repo, branch, commit, code, ver_name,
+           kver, krel, lto, susfs_ver, susfs_sha, zip_name, clang_ver) = sys.argv[1:16]
+          data = {
+              "flavor": flavor,
+              "variant": variant,
+              "repo": repo.removesuffix(".git").removeprefix("https://github.com/"),
+              "branch": branch,
+              "commit": commit[:8],
+              "ver_code": code,
+              "ver_name": ver_name,
+              "kver": kver,
+              "krel": krel,
+              "lto": lto,
+              "susfs_ver": susfs_ver,
+              "susfs_sha": susfs_sha,
+              "zip_name": zip_name,
+              "clang_ver": clang_ver,
+          }
+          with open(outp, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2, ensure_ascii=False)
+          PY
+
+      - name: Upload full debug & CRC artifact
+        if: ${{ always() && steps.susfs.outputs.deferred != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: op13-${{ needs.resolve.outputs.kernel_branch }}-${{ matrix.flavor }}-${{ steps.cfg.outputs.kver || 'err' }}-run-${{ github.run_number }}-${{ steps.crc_gate.outputs.status || 'ERROR' }}
+          path: ${{ runner.temp }}/out_pkg
+          retention-days: 14
+
+      - name: Upload release-ready payload (only when CRC gate PASS)
+        if: ${{ steps.susfs.outputs.deferred != 'true' && steps.crc_gate.outputs.status == 'PASS' && env.PUBLISH_RELEASE == 'true' && env.CLEAN_BASELINE != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ready-${{ matrix.flavor }}
+          path: ${{ runner.temp }}/release_ready
+          retention-days: 2
+
+      - name: Enforce CRC gate status
+        if: ${{ steps.susfs.outputs.deferred != 'true' && steps.crc_gate.outputs.status != 'PASS' }}
+        run: |
+          echo "ERROR: Multi-ROM KMI / CRC verification gate FAILED for ${ROOT_VARIANT}!"
+          cat "$RUNNER_TEMP/out_pkg/crc_verification_report.txt" || true
+          exit 1
+
+  publish_release:
+    name: Publish GitHub Release (5-in-1 or Single-Root)
+    needs: [resolve, build]
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      needs.resolve.outputs.publish_release == 'true' &&
+      needs.resolve.outputs.clean_baseline != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RESULT: ${{ needs.build.result }}
+      KERNEL_REF: ${{ needs.resolve.outputs.kernel_ref }}
+      KERNEL_BRANCH: ${{ needs.resolve.outputs.kernel_branch }}
+      ROOT_FLAVORS: ${{ needs.resolve.outputs.root_flavors }}
+      ENABLE_SUSFS: ${{ needs.resolve.outputs.enable_susfs }}
+      ENABLE_NOMOUNT: ${{ needs.resolve.outputs.enable_nomount }}
+      ENABLE_DROIDSPACES: ${{ needs.resolve.outputs.enable_droidspaces }}
+      LOS_KERN_SHA: ${{ needs.resolve.outputs.los_kern_sha }}
+      LOS_MODS_SHA: ${{ needs.resolve.outputs.los_mods_sha }}
+      LOS_DT_SHA: ${{ needs.resolve.outputs.los_dt_sha }}
+      SUSFS_SHA: ${{ needs.resolve.outputs.susfs_sha }}
+      AK3_SHA: ${{ needs.resolve.outputs.ak3_sha }}
+      AK3_ARM64_TOOLS_SHA: ${{ needs.resolve.outputs.ak3_arm64_tools_sha }}
+      REQUESTED_MATRIX: ${{ needs.resolve.outputs.matrix_json }}
+    steps:
+      - name: Download build-meta
+        uses: actions/download-artifact@v4
+        with:
+          name: build-meta
+          path: ${{ runner.temp }}/release_work/meta
+
+      - name: Download passing release-ready payload(s)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-ready-*
+          path: ${{ runner.temp }}/release_work/flavors
+
+      - name: Publish Release
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/release_work"
+
+          python3 - "$WORK" <<'PY'
+          import json, os, pathlib, sys
+
+          work = pathlib.Path(sys.argv[1])
+          flavors_dir = work / "flavors"
+          order = ["bakasu", "kernelsu", "next", "sukisu", "finasu"]
+          passed = {}
+          if flavors_dir.exists():
+              for meta_file in flavors_dir.glob("*/flavor_result.json"):
+                  data = json.loads(meta_file.read_text(encoding="utf-8"))
+                  data["_dir"] = str(meta_file.parent)
+                  passed[data["flavor"]] = data
+
+          if not passed:
+              if os.environ.get("BUILD_RESULT") == "success":
+                  print("No release artifacts were produced.")
+                  (work / "skip_release").write_text("1", encoding="utf-8")
+                  sys.exit(0)
+              sys.exit("ERROR: No Root variants passed build and KMI / CRC verification.")
+
+          requested = json.loads(os.environ["REQUESTED_MATRIX"])["include"]
+          skipped = [item["variant"] for item in requested if item["flavor"] not in passed]
+          items = [passed[name] for name in order if name in passed]
+          first = items[0]
+          kver = first["kver"]
+          lto = first["lto"]
+          susfs_ver = first["susfs_ver"]
+          enable_susfs = os.environ.get("ENABLE_SUSFS", "true") == "true"
+          nomount = os.environ.get("ENABLE_NOMOUNT", "false") == "true"
+          droidspaces = os.environ.get("ENABLE_DROIDSPACES", "false") == "true"
+          aggregated = os.environ.get("ROOT_FLAVORS", "all") == "all" or len(items) > 1
+          crc_line = (pathlib.Path(first["_dir"]) / "crc_summary_line.txt").read_text(encoding="utf-8").strip()
+          crc_table = (pathlib.Path(first["_dir"]) / "crc_table.md").read_text(encoding="utf-8").strip()
+          kernel_branch = os.environ["KERNEL_BRANCH"]
+          root_summary = ", ".join(f"{item['variant']} ({item['ver_code']})" for item in items)
+
+          lines = [
+              f"**OnePlus 13 (dodge)** · LineageOS {kernel_branch} · Kernel {kver}",
+              "",
+              "## Build Configuration",
+              "",
+              f"- **Kernel:** {kver}",
+              f"- **LTO:** {lto}",
+              f"- **Root:** {root_summary}",
+              f"- **SUSFS:** {'Enabled' if enable_susfs else 'Disabled'}",
+              f"- **NoMount:** {'Enabled' if nomount else 'Disabled'}",
+              f"- **Droidspaces:** {'Enabled' if droidspaces else 'Disabled'}",
+              f"- **KMI / CRC:** {crc_line}",
+          ]
+          lines += [
+              "",
+              "<details>",
+              "<summary>Packages</summary>",
+              "",
+              "| Root Variant | Version Code | Package |",
+              "| --- | ---: | --- |",
+          ]
+          for item in items:
+              lines.append(f"| {item['variant']} | {item['ver_code']} | `{item['zip_name']}` |")
+          if skipped:
+              lines += ["", f"Not included: {', '.join(skipped)}."]
+          lines += [
+              "",
+              "</details>",
+              "",
+              "<details>",
+              "<summary>Multi-ROM KMI / CRC Verification</summary>",
+              "",
+              crc_table,
+              "",
+              "</details>",
+              "",
+              "## Safety",
+              "",
+              "Verify that the package matches your ROM and kernel version. Back up your boot image and prepare a recovery method before flashing.",
+              "",
+          ]
+          (work / "release_notes.md").write_text("\n".join(lines), encoding="utf-8")
+          (work / "publish_meta.json").write_text(
+              json.dumps({
+                  "kver": kver,
+                  "tag_slug": "" if aggregated else {"bakasu":"bakasu","kernelsu":"kernelsu","next":"ksun","sukisu":"sukisu-nova","finasu":"finasu"}.get(items[0]["flavor"], items[0]["flavor"]),
+                  "root_title": " / ".join(f"{item['variant']} {item['ver_code']}" for item in items),
+                  "susfs_ver": susfs_ver,
+                  "enable_susfs": enable_susfs,
+                  "zips": [str(pathlib.Path(item["_dir"]) / item["zip_name"]) for item in items],
+              }, ensure_ascii=False),
+              encoding="utf-8",
+          )
+          PY
+
+          if [ -f "$WORK/skip_release" ]; then
+            echo "Release skipped: no eligible build artifacts."
+            exit 0
+          fi
+
+          KVER="$(jq -r '.kver' "$WORK/publish_meta.json")"
+          TAG_SLUG="$(jq -r '.tag_slug' "$WORK/publish_meta.json")"
+          ROOT_TITLE="$(jq -r '.root_title' "$WORK/publish_meta.json")"
+          SUSFS_VER="$(jq -r '.susfs_ver' "$WORK/publish_meta.json")"
+          HAS_SUSFS="$(jq -r '.enable_susfs' "$WORK/publish_meta.json")"
+          mapfile -t ZIPS < <(jq -r '.zips[]' "$WORK/publish_meta.json")
+
+          BUILD_DATE="$(date -u +%Y%m%d)"
+          BUILD_TIME="$(date -u +%H%M)"
+          BUILD_DATE_DASH="$(date -u +%Y-%m-%d)"
+          TAG_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ -n "$TAG_SLUG" ]; then
+            BASE_TAG="${KVER}-${BUILD_DATE}-${BUILD_TIME}-${TAG_SLUG}"
+          else
+            BASE_TAG="${KVER}-${BUILD_DATE}-${BUILD_TIME}"
+          fi
+          TAG="$BASE_TAG"
+          TITLE_SUFFIX=""
+          N=2
+          while gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; do
+            TAG="${BASE_TAG}-${N}"
+            TITLE_SUFFIX="-${N}"
+            N=$((N + 1))
+          done
+
+          if [ "$HAS_SUSFS" = "true" ]; then
+            TITLE="OP13 Multi-Root Kernel ${KVER} · ${ROOT_TITLE} & SUSFS ${SUSFS_VER} · ${BUILD_DATE_DASH}${TITLE_SUFFIX}"
+          else
+            TITLE="OP13 Multi-Root Kernel ${KVER} · ${ROOT_TITLE} · ${BUILD_DATE_DASH}${TITLE_SUFFIX}"
+          fi
+
+          # Create an annotated Git tag with real UTC tagger.date so GitHub /releases always sorts strictly newest-first
+          HEAD_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          TAG_OBJ_SHA="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/tags" \
+            -f tag="$TAG" \
+            -f message="$TITLE" \
+            -f object="$HEAD_SHA" \
+            -f type="commit" \
+            -f "tagger[name]=github-actions[bot]" \
+            -f "tagger[email]=41898282+github-actions[bot]@users.noreply.github.com" \
+            -f "tagger[date]=${TAG_ISO}" \
+            --jq '.sha')"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${TAG}" \
+            -f sha="$TAG_OBJ_SHA" >/dev/null
+
+          for attempt in 1 2 3; do
+            if gh release create "$TAG" "${ZIPS[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --notes-file "$WORK/release_notes.md"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "ERROR: gh release create failed after 3 attempts for $TAG" >&2
+              exit 1
+            fi
+          done
+, header, re.M)
+          if not match:
+              raise SystemExit("generated utsrelease.h has no UTS_RELEASE")
+          uts = match.group(1)
+          if uts.endswith("-dirty") or release.endswith("-dirty"):
+              raise SystemExit(f"-dirty remains in generated release: header={uts}, kernel.release={release}")
+          if uts != release:
+              raise SystemExit(f"UTS_RELEASE mismatch: header={uts}, kernel.release={release}")
+          print(f"Verified clean UTS_RELEASE: {uts}")
+          PY
           # while preserving the LOS git-describe hash in the real built UTS_RELEASE.
           python3 - <<'PY'
           from pathlib import Path
