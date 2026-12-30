@@ -130,14 +130,28 @@ case "$variant" in
     expected=$((30000 + count + 996))
     ;;
   finasu)
-    release="$(curl -fsSL --retry 3 --retry-delay 2 https://api.github.com/repos/LyraVoid/FinaSU/releases/latest)"
-    tag="$(jq -r '.tag_name' <<< "$release")"
-    asset="$(jq -r '[.assets[] | select(.name | endswith("-release.apk"))][0].browser_download_url // empty' <<< "$release")"
-    [ -n "$asset" ] || { echo "FinaSU release has no Manager APK." >&2; exit 1; }
-    curl -fLsS --retry 3 --max-time 180 "$asset" -o "$out/manager.apk"
-    version="$(apk_version "$asset")"
+    # Use the authenticated GitHub CLI for release metadata and asset download.
+    # curl against the public API / browser_download_url intermittently returns
+    # HTTP 403 on hosted runners even when GITHUB_TOKEN is available.
+    release="$(gh api repos/LyraVoid/FinaSU/releases/latest)"
+    tag="$(jq -r '.tag_name // empty' <<< "$release")"
+    asset_name="$(jq -r '[.assets[] | select(.name | endswith("-release.apk"))][0].name // empty' <<< "$release")"
+    [ -n "$tag" ] && [ -n "$asset_name" ] || {
+      echo "FinaSU latest release has no Manager APK." >&2
+      exit 1
+    }
+    gh release download "$tag" --repo LyraVoid/FinaSU --pattern "$asset_name" --dir "$tmp"
+    [ -s "$tmp/$asset_name" ] || {
+      echo "FinaSU Manager APK download failed: $asset_name" >&2
+      exit 1
+    }
+    cp "$tmp/$asset_name" "$out/manager.apk"
+    version="$(apk_version "$asset_name")"
     sha="$(git ls-remote https://github.com/LyraVoid/FinaSU.git "refs/tags/$tag^{}" "refs/tags/$tag" | awk '/\^\{\}$/ { peeled=$1 } $2 !~ /\^\{\}$/ { tag=$1 } END { print peeled ? peeled : tag }')"
-    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Unable to resolve FinaSU Release tag $tag." >&2; exit 1; }
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || {
+      echo "Unable to resolve FinaSU Release tag $tag." >&2
+      exit 1
+    }
     expected=""
     ;;
   *)
