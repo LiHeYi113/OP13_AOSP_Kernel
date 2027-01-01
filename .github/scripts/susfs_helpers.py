@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""WildKernels-aligned SUSFS & multi-Root integration helpers for Linux 6.6+.
+
+Subcommands (1:1 aligned with WildKernels/GKI_KernelSU_SUSFS):
+  guard-priority-helpers <fs/susfs.c>
+  restore-context        <patch_file> <kernel_tree>
+  fix-selinux-hide       <root_dir>
+  self-test
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import sys
+import tempfile
+
+
+def die(msg: str) -> None:
+    sys.exit(f"ERROR: {msg}")
+
+
+# ---------------------------------------------------------------------------
+# 1. guard-priority-helpers (mirrors WildKernels susfs_guard_priority_helpers.py)
+# ---------------------------------------------------------------------------
+_SWITCH_SIG = "static struct cred *susfs_switch_to_ksu_domain(void) {"
+_SWITCH_NEW = "static struct cred * __maybe_unused susfs_switch_to_ksu_domain(void) {"
+_RESTORE_SIG = "static void susfs_restore_creds(struct cred *orig_cred) {"
+_RESTORE_NEW = "static void __maybe_unused susfs_restore_creds(struct cred *orig_cred) {"
+
+
+def cmd_guard_priority_helpers(path: str) -> None:
+    p = pathlib.Path(path)
+    if not p.is_file():
+        die(f"{path}: not found")
+    src = p.read_text(encoding="utf-8", errors="replace")
+    orig = src
+    notes = []
+
+    if _SWITCH_SIG in src:
+        src = src.replace(_SWITCH_SIG, _SWITCH_NEW, 1)
+        notes.append("susfs_switch_to_ksu_domain -> __maybe_unused")
+    if _RESTORE_SIG in src:
+        src = src.replace(_RESTORE_SIG, _RESTORE_NEW, 1)
+        notes.append("susfs_restore_creds -> __maybe_unused")
+
+    if src == orig:
+        print("  susfs.c: credential helpers already guarded or absent (no-op)")
+        return
+
+    p.write_text(src, encoding="utf-8")
+    check = p.read_text(encoding="utf-8", errors="replace")
+    for sig, target in ((_SWITCH_SIG, _SWITCH_NEW), (_RESTORE_SIG, _RESTORE_NEW)):
+        if sig in orig and target not in check:
+            die(f"post-write check failed for {target}")
+    print("  susfs.c: " + "; ".join(notes))
+
+
+# ---------------------------------------------------------------------------
+# 2. restore-context (mirrors WildKernels susfs_restore_context.py)
+# ---------------------------------------------------------------------------
+_ANY_INCLUDE = re.compile(r'^#include\s+(?P<inc><[^>]+>|"[^"]+")')
+_TRACE_HOOK_INCLUDE = re.compile(r"^#include\s+<trace/hooks/[^>]+>")
+
+
+def _first_hunk_context_includes(hunk_lines: list[str]) -> list[str]:
+    out = []
+    for line in hunk_lines:
+        if line[:1] != " ":
+            continue
+        m = _ANY_INCLUDE.match(line[1:].strip())
+        if m:
+            out.append(m.group("inc"))
+    return out
+
+
+def _parse_patch_first_hunks(text: str) -> dict[str, list[str]]:
+    files: dict[str, list[str]] = {}
+    cur = None
+    hunk: list[str] = []
+    in_first = False
+
+    def flush() -> None:
+        nonlocal hunk, in_first
+        if cur is not None and in_first:
+            incs = _first_hunk_context_includes(hunk)
+            if incs:
+                files[cur] = incs
+        hunk = []
+        in_first = False
+
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            flush()
+            m = re.match(r"diff --git a/(\S+) b/", line)
+            cur = m.group(1) if m else None
+            continue
+        if line.startswith("@@"):
+            if in_first:
+                flush()
+                cur = None
+                continue
+            in_first = True
+            continue
+        if in_first:
+            hunk.append(line)
+    flush()
+    return files
+
+
+def _ensure_stub(tree: pathlib.Path, inc: str) -> pathlib.Path | None:
+    rel = inc.strip("<>")
+    header = tree / "include" / rel
+    if header.exists():
+        return None
+    header.parent.mkdir(parents=True, exist_ok=True)
+    guard = "_SUSFS_CONTEXT_STUB_" + re.sub(r"\W", "_", rel).upper()
+    header.write_text(
+        f"/* Stub created for SUSFS hunk context only; no symbols used. */\n"
+        f"#ifndef {guard}\n#define {guard}\n#endif\n",
+        encoding="utf-8",
+    )
+    return header
+
+
+def cmd_restore_context(patch_file: str, tree_dir: str) -> None:
+    patch_path = pathlib.Path(patch_file)
+    tree = pathlib.Path(tree_dir)
+    if not patch_path.is_file():
+        die(f"{patch_file}: not found")
+    plan = _parse_patch_first_hunks(patch_path.read_text(encoding="utf-8", errors="replace"))
+
+    added, stubbed = [], []
+    for rel, includes in plan.items():
+        if not any(_TRACE_HOOK_INCLUDE.match("#include " + i) for i in includes):
+            continue
+        target = tree / rel
+        if not target.is_file():
+            continue
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        present = [ln.strip() for ln in lines]
+
+        changed = False
+        cursor = 0
+        for inc in includes:
+            want = f"#include {inc}"
+            try:
+                idx = present.index(want, cursor)
+            except ValueError:
+                idx = None
+            if idx is not None:
+                cursor = idx + 1
+                continue
+            if not _TRACE_HOOK_INCLUDE.match("#include " + inc):
+                continue
+            lines.insert(cursor, want + "\n")
+            present.insert(cursor, want)
+            added.append(f"{rel}: {want}")
+            stub = _ensure_stub(tree, inc)
+            if stub:
+                stubbed.append(str(stub.relative_to(tree)))
+            cursor += 1
+            changed = True
+        if changed:
+            target.write_text("".join(lines), encoding="utf-8")
+
+    for a in added:
+        print(f"  context restored : {a}")
+    for s in stubbed:
+        print(f"  stub header made : {s}")
+    if not added and not stubbed:
+        print("  context already complete (no-op)")
+
+
+# ---------------------------------------------------------------------------
+# 3. fix-selinux-hide (mirrors WildKernels susfs/action.yml 6.6+ selinux_hide fix)
+# ---------------------------------------------------------------------------
+def cmd_fix_selinux_hide(search_root: str) -> None:
+    root = pathlib.Path(search_root)
+    if not root.exists():
+        die(f"{search_root}: not found")
+    files = [p for p in root.rglob("selinux_hide.c") if ".git" not in p.parts]
+    if not files:
+        print(f"  no selinux_hide.c under {search_root} (no-op)")
+        return
+
+    for f in files:
+        src = f.read_text(encoding="utf-8", errors="replace")
+        orig = src
+        notes = []
+
+        if "extern void security_dump_masked_av_fn" in src:
+            # Extern-function form (after 10_enable_susfs_for_ksu.patch on tiann/KernelSU)
+            src = src.replace("if (security_dump_masked_av_fn)", "if (&security_dump_masked_av_fn)")
+            src = src.replace("if (security_dump_masked_av_fn != NULL)", "if (&security_dump_masked_av_fn != NULL)")
+            src = src.replace("if (context_struct_compute_av_fn)", "if (&context_struct_compute_av_fn)")
+            src = src.replace("if (context_struct_compute_av_fn != NULL)", "if (&context_struct_compute_av_fn != NULL)")
+            notes.append("extern-function &form")
+        elif "if (security_dump_masked_av_fn)" in src or "if (context_struct_compute_av_fn)" in src:
+            src = src.replace("if (security_dump_masked_av_fn)", "if (security_dump_masked_av_fn != NULL)")
+            src = src.replace("if (context_struct_compute_av_fn)", "if (context_struct_compute_av_fn != NULL)")
+            notes.append("pointer != NULL form")
+
+        if re.search(r"^static int security_context_to_sid_with_policy", src, re.MULTILINE):
+            src = re.sub(r"^static int security_context_to_sid_with_policy", "int security_context_to_sid_with_policy", src, flags=re.MULTILINE)
+            src = re.sub(r"^static int security_sid_to_context_with_policy", "int security_sid_to_context_with_policy", src, flags=re.MULTILINE)
+            src = re.sub(r"^static void security_compute_av_user_with_policy", "void security_compute_av_user_with_policy", src, flags=re.MULTILINE)
+            src = re.sub(r"^static void __nocfi security_compute_av_user_with_policy", "void __nocfi security_compute_av_user_with_policy", src, flags=re.MULTILINE)
+            notes.append("stripped static from policy helpers")
+
+        if src != orig:
+            f.write_text(src, encoding="utf-8")
+            print(f"  patched {f}: {', '.join(notes)}")
+        else:
+            print(f"  {f}: already clean (no-op)")
+
+
+# ---------------------------------------------------------------------------
+# Minimal runnable self-test (no external test framework)
+# ---------------------------------------------------------------------------
+def cmd_self_test() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        p = pathlib.Path(td)
+
+        # 1. guard-priority-helpers
+        sf = p / "susfs.c"
+        sf.write_text(f"{_SWITCH_SIG}\n  return NULL;\n}}\n{_RESTORE_SIG}\n}}\n", encoding="utf-8")
+        cmd_guard_priority_helpers(str(sf))
+        out1 = sf.read_text(encoding="utf-8")
+        assert _SWITCH_NEW in out1 and _RESTORE_NEW in out1
+        cmd_guard_priority_helpers(str(sf))  # idempotent
+
+        # 2. restore-context
+        kt = p / "kernel"
+        (kt / "fs").mkdir(parents=True)
+        (kt / "fs" / "namespace.c").write_text("#include <linux/fs.h>\nint x;\n", encoding="utf-8")
+        pf = p / "50.patch"
+        pf.write_text(
+            "diff --git a/fs/namespace.c b/fs/namespace.c\n"
+            "@@ -1,3 +1,4 @@\n"
+            " #include <linux/fs.h>\n"
+            " #include <trace/hooks/foo.h>\n"
+            "+#include <linux/susfs.h>\n",
+            encoding="utf-8",
+        )
+        cmd_restore_context(str(pf), str(kt))
+        assert "#include <trace/hooks/foo.h>" in (kt / "fs" / "namespace.c").read_text(encoding="utf-8")
+        assert (kt / "include" / "trace" / "hooks" / "foo.h").is_file()
+
+        # 3. fix-selinux-hide (both forms + static __nocfi)
+        rd1 = p / "ksu_ext"
+        rd1.mkdir()
+        (rd1 / "selinux_hide.c").write_text(
+            "extern void security_dump_masked_av_fn(void);\n"
+            "static int security_context_to_sid_with_policy(void);\n"
+            "static void __nocfi security_compute_av_user_with_policy(void) {}\n"
+            "void f(void) { if (security_dump_masked_av_fn) {} }\n",
+            encoding="utf-8",
+        )
+        cmd_fix_selinux_hide(str(rd1))
+        out3 = (rd1 / "selinux_hide.c").read_text(encoding="utf-8")
+        assert "if (&security_dump_masked_av_fn)" in out3
+        assert "\nint security_context_to_sid_with_policy(" in out3
+        assert "\nvoid __nocfi security_compute_av_user_with_policy(" in out3
+
+
+    print("ALL SELF-TESTS PASSED!")
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        die(__doc__ or "missing subcommand")
+    cmd = sys.argv[1]
+    if cmd == "guard-priority-helpers" and len(sys.argv) == 3:
+        cmd_guard_priority_helpers(sys.argv[2])
+    elif cmd == "restore-context" and len(sys.argv) == 4:
+        cmd_restore_context(sys.argv[2], sys.argv[3])
+    elif cmd == "fix-selinux-hide" and len(sys.argv) == 3:
+        cmd_fix_selinux_hide(sys.argv[2])
+    elif cmd == "self-test":
+        cmd_self_test()
+    else:
+        die(f"invalid arguments for '{cmd}'")
+
+
+if __name__ == "__main__":
+    main()
